@@ -6,8 +6,10 @@ __pycache__/
 # Node
 node_modules/
 
-# 构建产物（由 package.py 生成）
+# 构建产物（由 package.py 生成到仓库上级目录）
 *.zip
+# 发布用预编译包需要入库
+!releases/*.zip
 
 # 编辑器 / 系统
 .DS_Store
