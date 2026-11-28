@@ -1,0 +1,12 @@
+{
+  "name": "decky-gameinfo",
+  "version": "2.0.0",
+  "description": "Steam Deck Decky 插件：商店页速查面板（史低价格 / 游戏库 / XGP / Epic 免费记录）",
+  "private": true,
+  "scripts": {
+    "build": "bash build.sh",
+    "test": "bash tests/run.sh"
+  },
+  "keywords": ["decky", "steam-deck", "steam", "xgp", "itad", "gameinfo"],
+  "license": "MIT"
+}

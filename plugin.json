@@ -1,0 +1,9 @@
+{
+  "name": "decky-GameInfo",
+  "author": "Wang",
+  "flags": [],
+  "publish": {
+    "tags": ["utility", "store", "steam-deck"],
+    "description": "Steam 商店页顶部可收缩速查面板：史低价格 / 是否已拥有 / 是否在 XGP / Epic 是否曾免费。内置本地数据库，页面只读取游戏名与 appid。"
+  }
+}

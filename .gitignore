@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Node
+node_modules/
+
+# 构建产物（由 package.py 生成）
+*.zip
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.log
+
+# 本地调试缓存 / 测试沙箱
+.pytest_cache/
+.coverage
+.testhome/
