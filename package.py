@@ -26,6 +26,7 @@ FILES = [
     "dist/index.js",
     "db/xgp.json",
     "README.md",
+    "LICENSE",
 ]
 
 
