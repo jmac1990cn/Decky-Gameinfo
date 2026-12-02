@@ -76,6 +76,40 @@ class BackendTest(unittest.TestCase):
         self.assertTrue(out["epic"]["found"])
         self.assertEqual(out["epic"]["item"]["appid"], "12345")
 
+    def test_epic_retry_on_timeout_and_progress(self):
+        calls = {"n": 0}
+
+        def flaky(url, method="GET", body=None, timeout=25):
+            if "/giveaways/v1" in url:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise TimeoutError("The read operation timed out")
+            return fake_http(url, method=method, body=body, timeout=timeout)
+
+        with mock.patch.object(main, "_http", side_effect=flaky):
+            r = asyncio.run(main.Plugin.rebuild_epic(main.Plugin, key="fake-key"))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(calls["n"], 2, "首次超时后应自动重试")
+        p = asyncio.run(main.Plugin.epic_progress(main.Plugin))
+        self.assertFalse(p["running"])
+        self.assertEqual(p["phase"], "done")
+
+    def test_epic_resume_from_checkpoint(self):
+        key_hash = __import__("hashlib").sha256(b"fake-key").hexdigest()[:16]
+        main._write_json(main._db_path("epic_scan"), {
+            "keyHash": key_hash, "offset": 50, "done": False,
+            "giveaways": {GID: {"itadId": GID, "title": "Test Game",
+                                "count": 1, "records": []}},
+        })
+        with mock.patch.object(main, "_http", side_effect=fake_http):
+            r = asyncio.run(main.Plugin.rebuild_epic(main.Plugin, key="fake-key"))
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["resumed"])
+        self.assertEqual(r["scannedGiveaways"], 52)
+        data = main._read_json(main._db_path("epic_free"))
+        self.assertEqual(data["items"][0]["count"], 2)
+        self.assertFalse(os.path.exists(main._db_path("epic_scan")))
+
     def test_price_build_and_lookup(self):
         main._write_json(main._db_path("owned"), {
             "updated": "2026-11-26", "count": 1,
@@ -127,7 +161,7 @@ class BackendTest(unittest.TestCase):
         P = main.Plugin
         with mock.patch.object(main, "_http", side_effect=fake_http):
             for name in ("get_settings", "get_db_info", "rebuild_owned", "rebuild_epic",
-                         "rebuild_prices", "rebuild_all", "lookup"):
+                         "epic_progress", "rebuild_prices", "rebuild_all", "lookup"):
                 r = asyncio.run(getattr(P, name)(P))
                 self.assertIsInstance(r, dict, name)
 
