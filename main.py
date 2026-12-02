@@ -13,8 +13,10 @@
    新增文件，只能覆盖已有文件。
 """
 
+import asyncio
 import datetime
 import glob
+import hashlib
 import json
 import os
 import re
@@ -128,6 +130,36 @@ def _http(url, method="GET", body=None, timeout=25):
         return json.loads(raw)
     except Exception:
         return raw
+
+
+def _http_retry(url, method="GET", body=None, timeout=15, attempts=3):
+    """带重试的 ITAD 请求：单次超时/429/5xx 不再让整次库更新直接失败。"""
+    last = None
+    for i in range(max(1, attempts)):
+        try:
+            return _http(url, method=method, body=body, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in (408, 425, 429, 500, 502, 503, 504):
+                raise
+        except Exception as e:
+            last = e
+        if i < attempts - 1:
+            time.sleep(0.6 * (2 ** i))
+    raise last
+
+
+# Epic 扫描进度：供前端在长时间更新时轮询显示，避免"看起来卡死"
+_EPIC_PROGRESS = {
+    "running": False, "phase": "", "scanned": 0, "epic": 0,
+    "mapped": 0, "skippedPages": 0, "skippedChunks": 0,
+    "resumed": False, "error": "", "updated": "",
+}
+
+
+def _epic_progress(**changes):
+    _EPIC_PROGRESS.update(changes)
+    return dict(_EPIC_PROGRESS)
 
 
 def _norm_title(s):
@@ -537,20 +569,52 @@ def _chunked(seq, size):
 
 
 def _refresh_epic(key):
-    """全量拉取 ITAD 赠送列表 → 过滤 Epic → 批量映射 Steam appid → 生成本地库"""
+    """全量拉取 ITAD 赠送列表 → 过滤 Epic → 批量映射 Steam appid → 生成本地库。
+
+    ITAD 单次最多返回 50 条，全量约 50 页、耗时 2~3 分钟；加入分页重试与
+    断点续传，任何一页偶发超时都不会让整次更新白跑。
+    """
     if not key:
         raise RuntimeError("未配置 ITAD API key（在插件设置中填写，免费申请：isthereanydeal.com/apps/my）")
 
     base = "https://api.isthereanydeal.com"
+    state_path = _db_path("epic_scan")
+    key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    state = _read_json(state_path, None) or {}
+    resumed = bool(state.get("keyHash") == key_hash and not state.get("done"))
     giveaways = {}
-    offset = 0
+    if resumed:
+        for gid, rec in (state.get("giveaways") or {}).items():
+            if isinstance(rec, dict) and rec.get("itadId"):
+                giveaways[gid] = rec
+    offset = int(state.get("offset") or 0) if resumed else 0
     page_limit = 50
+    scanned = offset
+    skipped_pages = 0
+    skipped_chunks = 0
+    _epic_progress(phase="scan", scanned=scanned, epic=len(giveaways),
+                   skippedPages=0, skippedChunks=0, resumed=resumed, error="")
+
+    def save_state(done=False):
+        _write_json(state_path, {
+            "keyHash": key_hash, "offset": offset, "done": done,
+            "scanned": scanned, "giveaways": giveaways,
+            "updated": _today(),
+        })
+
     while offset < 20000:
         url = (
             base + "/giveaways/v1?key=" + urllib.parse.quote(key)
             + "&offset=%d&limit=%d&expired=true&sort=-publish" % (offset, page_limit)
         )
-        batch = _http(url, timeout=40)
+        try:
+            batch = _http_retry(url, timeout=15, attempts=3)
+        except Exception as e:
+            save_state(False)
+            raise RuntimeError(
+                "扫描第 %d 页失败（进度已保存，再点一次「更新 Epic」可续传）：%s"
+                % (scanned // page_limit + 1, e)
+            )
         if not isinstance(batch, list) or not batch:
             break
         for g in batch:
@@ -574,27 +638,30 @@ def _refresh_epic(key):
                     "url": g.get("details") or g.get("url"),
                 })
         offset += len(batch)
+        scanned = offset
+        save_state(False)
+        _epic_progress(scanned=scanned, epic=len(giveaways))
         if len(batch) < page_limit:
             break
-        time.sleep(0.15)
+        time.sleep(0.05)
 
     if not giveaways:
         raise RuntimeError("ITAD 未返回 Epic 赠送记录（检查 key 是否有效）")
 
+    _epic_progress(phase="map", mapped=0)
     gids = list(giveaways.keys())
     by_appid = {}
     mapped = 0
+    lookup_url = base + "/lookup/shop/61/id/v1?key=" + urllib.parse.quote(key)
     for chunk in _chunked(gids, 200):
         try:
-            r = _http(
-                base + "/lookup/shop/61/id/v1?key=" + urllib.parse.quote(key),
-                method="POST",
-                body=chunk,
-                timeout=40,
-            )
+            r = _http_retry(lookup_url, method="POST", body=chunk, timeout=20, attempts=3)
         except Exception:
+            skipped_chunks += 1
+            _epic_progress(skippedChunks=skipped_chunks)
             continue
         if not isinstance(r, dict):
+            skipped_chunks += 1
             continue
         for gid, shop_ids in r.items():
             appid = _appid_from_shop_ids(shop_ids)
@@ -615,7 +682,8 @@ def _refresh_epic(key):
             entry["count"] += rec["count"]
             entry["records"].extend(rec["records"])
             mapped += 1
-        time.sleep(0.15)
+        _epic_progress(mapped=mapped)
+        time.sleep(0.05)
 
     items = []
     for appid, entry in by_appid.items():
@@ -634,11 +702,21 @@ def _refresh_epic(key):
         "items": items,
     }
     _write_json(_db_path("epic_free"), out)
+    # 全量完成才清除续传点；key 变更时下次自动从头扫描
+    try:
+        os.remove(state_path)
+    except OSError:
+        pass
+    _epic_progress(phase="done", scanned=scanned, epic=len(giveaways), mapped=mapped,
+                   skippedPages=skipped_pages, skippedChunks=skipped_chunks,
+                   updated=out["updated"], error="")
     return {
         "ok": True,
         "count": out["count"],
         "mapped": mapped,
-        "scannedGiveaways": offset,
+        "scannedGiveaways": scanned,
+        "resumed": resumed,
+        "skippedChunks": skipped_chunks,
         "updated": out["updated"],
     }
 
@@ -1029,12 +1107,26 @@ class Plugin:
             return {"ok": False, "error": str(e)}
 
     @staticmethod
+    async def epic_progress(self=None, **kwargs):
+        """前端轮询用：返回 Epic 长时间更新的实时进度。"""
+        return dict(_EPIC_PROGRESS)
+
+    @staticmethod
     async def rebuild_epic(self=None, key="", **kwargs):
+        # 放到线程池执行，避免阻塞 Decky 后端的 asyncio 事件循环；
+        # 前端可同时调用 epic_progress 显示扫描进度。
+        if _EPIC_PROGRESS.get("running"):
+            return {"ok": True, "running": True, "msg": "Epic 更新正在进行中"}
+        k = str(key or _settings().get("itadKey") or "").strip()
+        _epic_progress(running=True, phase="start", error="")
         try:
-            k = str(key or _settings().get("itadKey") or "").strip()
-            return _refresh_epic(k)
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(None, _refresh_epic, k)
         except Exception as e:
+            _epic_progress(phase="error", error=str(e))
             return {"ok": False, "error": str(e)}
+        finally:
+            _EPIC_PROGRESS["running"] = False
 
     @staticmethod
     async def rebuild_prices(self=None, key="", appids=None, **kwargs):
