@@ -248,15 +248,39 @@
                 .then(function () { setBusy(false); });
         }
 
+        function epicProgressText(p) {
+            if (!p || !p.running) { return ""; }
+            if (p.phase === "map") {
+                return "正在更新 Epic：已匹配 " + (p.mapped || 0) + " 款 Steam 游戏…";
+            }
+            var scanned = p.scanned || 0;
+            return "正在更新 Epic：已扫描 " + scanned + " 条赠送记录，命中 "
+                + (p.epic || 0) + " 条…";
+        }
+
         function rebuild(name) {
             setBusy(true);
-            setMsg("正在更新 " + name + " 库…");
+            setMsg(name === "epic" ? "正在更新 Epic：准备连接 ITAD…" : "正在更新 " + name + " 库…");
+            var timer = null;
+            if (name === "epic") {
+                timer = setInterval(function () {
+                    call(serverApi, "epic_progress").then(function (p) {
+                        var text = epicProgressText(p);
+                        if (text) { setMsg(text); }
+                    }).catch(function () { /* 进度轮询失败不影响主请求 */ });
+                }, 1500);
+            }
             call(serverApi, "rebuild_" + name, { key: itadKey }).then(function (r) {
                 if (!r || !r.ok) { throw (r && r.error) || "更新失败"; }
-                setMsg(name + " 库已更新" + (r.count != null ? "：" + r.count + " 条" : ""));
+                if (r.running) { return; }
+                var extra = [];
+                if (r.resumed) { extra.push("断点续传"); }
+                if (r.skippedChunks) { extra.push("跳过 " + r.skippedChunks + " 组映射"); }
+                setMsg(name + " 库已更新" + (r.count != null ? "：" + r.count + " 条" : "")
+                    + (extra.length ? "（" + extra.join("，") + "）" : ""));
                 return refreshInfo();
             }).catch(function (e) { setMsg("更新失败：" + e); })
-                .then(function () { setBusy(false); });
+                .then(function () { if (timer) { clearInterval(timer); } setBusy(false); });
         }
 
         var appid = (status && status.appid) || "";
