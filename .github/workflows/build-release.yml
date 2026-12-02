@@ -1,0 +1,56 @@
+name: Build and publish latest
+
+# 每次 main 有代码更新后自动测试、打包，并覆盖同一个 latest Release，
+# 用户始终从这个固定地址拿到最新版：
+# https://github.com/jmac1990cn/Decky-Gameinfo/releases/download/latest/decky-GameInfo.zip
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'releases/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run tests
+        run: bash tests/run.sh
+
+      - name: Build plugin zip
+        run: python3 package.py
+
+      - name: Prepare stable package name
+        run: |
+          VERSION=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
+          SRC="decky-GameInfo-$VERSION.zip"
+          test -f "$SRC"
+          cp "$SRC" decky-GameInfo.zip
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+
+      - name: Publish latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES="自动构建于 $(date -u +'%Y-%m-%d %H:%M UTC')，对应 package.json 版本 $VERSION。下载 decky-GameInfo.zip，解压到 ~/homebrew/plugins/decky-GameInfo/ 即可。"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest decky-GameInfo.zip "$SRC" --clobber
+            gh release edit latest --title "decky-GameInfo 最新版 ($VERSION)" --notes "$NOTES"
+          else
+            gh release create latest decky-GameInfo.zip "$SRC" \
+              --title "decky-GameInfo 最新版 ($VERSION)" --notes "$NOTES" --latest
+          fi
+          echo "Published latest release for $VERSION"
