@@ -35,9 +35,11 @@ jobs:
       - name: Prepare stable package name
         run: |
           VERSION=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
-          SRC="decky-GameInfo-$VERSION.zip"
+          # package.py 把 zip 生成到仓库上级目录，这里复制回工作区再上传
+          SRC="../decky-GameInfo-$VERSION.zip"
           test -f "$SRC"
           cp "$SRC" decky-GameInfo.zip
+          cp "$SRC" "decky-GameInfo-$VERSION.zip"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "SRC=$SRC" >> "$GITHUB_ENV"
 
