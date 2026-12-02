@@ -20,7 +20,7 @@ Steam Deck / Decky 插件：打开 Steam 商店游戏详情页时，在页面顶
 ## 安装
 
 1. 安装 Decky Loader。
-2. 直接下载预编译包：[decky-GameInfo-2.0.1.zip](releases/decky-GameInfo-2.0.1.zip)；或运行 `python3 package.py` 自行生成。
+2. 直接下载最新版预编译包：[decky-GameInfo.zip](https://github.com/jmac1990cn/Decky-Gameinfo/releases/download/latest/decky-GameInfo.zip)；或运行 `python3 package.py` 自行生成。该文件由 GitHub Actions 在每次 `main` 更新后自动构建并覆盖，始终对应最新代码。
 3. 解压到 `~/homebrew/plugins/decky-GameInfo/`，目录下直接包含 `plugin.json`、`main.py`、`dist/index.js`、`db/`。
 4. 重载 Decky，在快速访问菜单中看到「⚡ 游戏速查」。
 
