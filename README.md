@@ -20,7 +20,7 @@ Steam Deck / Decky 插件：打开 Steam 商店游戏详情页时，在页面顶
 ## 安装
 
 1. 安装 Decky Loader。
-2. 直接下载预编译包：[decky-GameInfo-2.0.0.zip](releases/decky-GameInfo-2.0.0.zip)；或运行 `python3 package.py` 自行生成。
+2. 直接下载预编译包：[decky-GameInfo-2.0.1.zip](releases/decky-GameInfo-2.0.1.zip)；或运行 `python3 package.py` 自行生成。
 3. 解压到 `~/homebrew/plugins/decky-GameInfo/`，目录下直接包含 `plugin.json`、`main.py`、`dist/index.js`、`db/`。
 4. 重载 Decky，在快速访问菜单中看到「⚡ 游戏速查」。
 
@@ -29,7 +29,7 @@ Steam Deck / Decky 插件：打开 Steam 商店游戏详情页时，在页面顶
 1. 打开快速访问菜单 →「游戏速查」。
 2. 没有 ITAD API Key 时，点击渐变卡片跳转官网免费申请；填好后点「保存并启用」。已配置时只显示脱敏 key 和「修改 Key」入口。
 3. 打开任意 Steam 商店游戏详情页，页面顶部出现速查面板；点击标题栏可收缩，状态会被记住。
-4. 需要刷新 XGP / Epic 目录时，点击设置面板里的两个图标按钮（「更新 XGP」/「更新 Epic」）。
+4. 需要刷新 XGP / Epic 目录时，点击设置面板里的两个图标按钮（「更新 XGP」/「更新 Epic」）。Epic 全量扫描约 2~3 分钟，面板会实时显示扫描进度；单页超时会自动重试，中断后再点一次可从断点续传。
 
 ## 数据源
 
