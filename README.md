@@ -29,16 +29,18 @@ Steam Deck / Decky 插件：打开 Steam 商店游戏详情页时，在页面顶
 1. 打开快速访问菜单 →「游戏速查」。
 2. 没有 ITAD API Key 时，点击渐变卡片跳转官网免费申请；填好后点「保存并启用」。已配置时只显示脱敏 key 和「修改 Key」入口。
 3. 打开任意 Steam 商店游戏详情页，页面顶部出现速查面板；点击标题栏可收缩，状态会被记住。
-4. 需要刷新 XGP / Epic 目录时，点击设置面板里的两个图标按钮（「更新 XGP」/「更新 Epic」）。Epic 全量扫描约 2~3 分钟，面板会实时显示扫描进度；单页超时会自动重试，中断后再点一次可从断点续传。
+4. 库更新区只有两个选项：
+   - **自动更新**（默认开启）：每周五 12:00（本机时间）自动更新 Steam 游戏库、XGP、Epic；错过时间后下次启动会补跑一次，卡片上显示下次执行时间，点一下即可关闭/开启。
+   - **手动更新**：点后立即更新上述三个库，面板实时显示当前阶段（游戏库 / XGP / Epic）。Epic 全量扫描约 2~3 分钟，单页超时会自动重试，中断后再点一次可从断点续传。
 
 ## 数据源
 
 | 功能 | 来源 | 更新方式 |
 |---|---|---|
 | 史低价格 | ITAD `/lookup/id/shop/61/v1` + `/games/prices/v3?country=CN&shops=61` | 打开游戏页实时查询，需 key |
-| 游戏库 | Steam 客户端 `appStore.m_mapApps`（`app_type=1`，排除附属条目）+ `dynamicstore/userdata` | 首次 / 旧库升级自动同步，失败 10 分钟后重试 |
-| XGP | 内置 631 条目录 + `catalog.gamepass.com` | 点击「更新 XGP」，与内置库合并去重 |
-| Epic 免费 | ITAD `/giveaways/v1` + `/lookup/shop/61/id/v1` | 点击「更新 Epic」，需 key，自动分页 |
+| 游戏库 | Steam 客户端 `appStore.m_mapApps`（`app_type=1`，排除附属条目）+ `dynamicstore/userdata` | 首次自动同步；之后每周五 12:00 自动更新或点「手动更新」 |
+| XGP | 内置 631 条目录 + `catalog.gamepass.com` | 每周五 12:00 自动更新 / 「手动更新」，与内置库合并去重 |
+| Epic 免费 | ITAD `/giveaways/v1` + `/lookup/shop/61/id/v1` | 每周五 12:00 自动更新 / 「手动更新」，需 key，自动分页 |
 
 数据文件保存在 `~/homebrew/data/decky-GameInfo/`，更新插件不会丢失。
 
