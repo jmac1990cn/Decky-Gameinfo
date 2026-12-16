@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """后端离线测试：mock ITAD 响应，验证数据库生成与查询（不写入真实 Deck 数据目录）"""
 import asyncio
+import datetime
 import json
 import os
 import sys
@@ -157,10 +158,56 @@ class BackendTest(unittest.TestCase):
         self.assertIn("~/homebrew/plugins/decky-GameInfo/", readme)
         self.assertIn("~/homebrew/data/decky-GameInfo/", readme)
 
+    def test_auto_update_slot_and_toggle(self):
+        fri = datetime.datetime(2026, 12, 18, 12, 0)
+        self.assertEqual(main._last_due_slot(datetime.datetime(2026, 12, 18, 10, 0)),
+                         fri - datetime.timedelta(days=7))
+        self.assertEqual(main._last_due_slot(datetime.datetime(2026, 12, 18, 13, 0)), fri)
+        self.assertEqual(main._next_due_slot(datetime.datetime(2026, 12, 18, 10, 0)), fri)
+        self.assertEqual(main._next_due_slot(datetime.datetime(2026, 12, 18, 13, 0)),
+                         fri + datetime.timedelta(days=7))
+        s = main._settings()
+        s["autoUpdate"] = False
+        s["lastAutoUpdate"] = ""
+        main._save_settings(s)
+        self.assertFalse(asyncio.run(main.Plugin.update_settings(main.Plugin))["autoUpdate"])
+        self.assertFalse(main._auto_update_due())
+        r = asyncio.run(main.Plugin.set_auto_update(main.Plugin, enabled=True))
+        self.assertTrue(r["autoUpdate"])
+        self.assertTrue(main._auto_update_due())
+        s = main._settings()
+        s["lastAutoUpdate"] = datetime.datetime.now().isoformat()
+        main._save_settings(s)
+        self.assertFalse(main._auto_update_due())
+
+    def test_update_all_libraries(self):
+        s = main._settings()
+        s["lastAutoUpdate"] = ""
+        main._save_settings(s)
+        calls = []
+
+        def fake(name):
+            def run(*a, **kw):
+                calls.append(name)
+                return {"ok": True, "count": 1}
+            return run
+
+        with mock.patch.object(main, "_scan_steam_library", side_effect=fake("owned")), \
+                mock.patch.object(main, "_refresh_xgp", side_effect=fake("xgp")), \
+                mock.patch.object(main, "_refresh_epic", side_effect=fake("epic")):
+            r = main._update_all_libraries(key="fake-key", auto=True)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(calls, ["owned", "xgp", "epic"])
+        self.assertTrue(main._settings()["lastAutoUpdate"])
+        p = asyncio.run(main.Plugin.update_progress(main.Plugin))
+        self.assertFalse(p["running"])
+        self.assertEqual(p["phase"], "done")
+
     def test_all_methods_loader_style(self):
         P = main.Plugin
         with mock.patch.object(main, "_http", side_effect=fake_http):
-            for name in ("get_settings", "get_db_info", "rebuild_owned", "rebuild_epic",
+            for name in ("get_settings", "get_db_info", "update_settings", "set_auto_update",
+                         "update_progress", "rebuild_owned", "rebuild_epic",
                          "epic_progress", "rebuild_prices", "rebuild_all", "lookup"):
                 r = asyncio.run(getattr(P, name)(P))
                 self.assertIsInstance(r, dict, name)
