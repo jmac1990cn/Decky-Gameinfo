@@ -210,7 +210,12 @@ def _parse_names_arg(names):
 # 设置
 # ---------------------------------------------------------------------------
 
-DEFAULT_SETTINGS = {"itadKey": "", "steamPath": ""}
+DEFAULT_SETTINGS = {
+    "itadKey": "",
+    "steamPath": "",
+    "autoUpdate": True,
+    "lastAutoUpdate": "",
+}
 
 
 def _settings():
@@ -225,6 +230,122 @@ def _settings():
 
 def _save_settings(s):
     _write_json(os.path.join(_data_dir(), "settings.json"), s)
+
+
+# ---------------------------------------------------------------------------
+# 自动更新调度：每周五 12:00（本地时间）更新 Steam 游戏库 / XGP / Epic
+# ---------------------------------------------------------------------------
+
+_UPDATE_SLOT_WEEKDAY = 4  # datetime.weekday(): Mon=0 ... Fri=4
+
+
+def _last_due_slot(now=None):
+    """返回当前时刻之前最近一个「周五 12:00」；未到本周五时回退到上周五。"""
+    now = now or datetime.datetime.now()
+    slot = now.replace(hour=12, minute=0, second=0, microsecond=0)
+    slot -= datetime.timedelta(days=(slot.weekday() - _UPDATE_SLOT_WEEKDAY) % 7)
+    if slot > now:
+        slot -= datetime.timedelta(days=7)
+    return slot
+
+
+def _next_due_slot(now=None):
+    """返回下一次将要执行的周五 12:00。"""
+    now = now or datetime.datetime.now()
+    slot = now.replace(hour=12, minute=0, second=0, microsecond=0)
+    slot += datetime.timedelta(days=(_UPDATE_SLOT_WEEKDAY - slot.weekday()) % 7)
+    if slot <= now:
+        slot += datetime.timedelta(days=7)
+    return slot
+
+
+def _auto_update_due():
+    """是否该跑本周自动更新：开关打开、且上次成功时间早于最近一个周五 12:00。"""
+    s = _settings()
+    if not s.get("autoUpdate"):
+        return False
+    slot = _last_due_slot()
+    last_raw = s.get("lastAutoUpdate")
+    if last_raw:
+        try:
+            last = datetime.datetime.fromisoformat(str(last_raw))
+            if last >= slot:
+                return False
+        except Exception:
+            pass
+    return True
+
+
+_UPDATE_PROGRESS = {
+    "running": False, "phase": "", "results": {}, "error": "", "auto": False,
+}
+_UPDATE_BUSY = threading.Lock()
+
+
+def _set_update_progress(**changes):
+    _UPDATE_PROGRESS.update(changes)
+    return dict(_UPDATE_PROGRESS)
+
+
+def _update_all_libraries(key="", auto=False):
+    """顺序更新 Steam 游戏库 / XGP / Epic；单库失败不影响其余库。"""
+    if not _UPDATE_BUSY.acquire(blocking=False):
+        return {"ok": False, "error": "已有更新任务正在运行", "running": True}
+    results = {}
+    try:
+        k = str(key or _settings().get("itadKey") or "").strip()
+        _set_update_progress(running=True, phase="start", results={}, error="", auto=auto)
+        for name, fn in (
+            ("owned", _scan_steam_library),
+            ("xgp", _refresh_xgp),
+            ("epic", lambda: _refresh_epic(k)),
+        ):
+            _set_update_progress(phase=name)
+            try:
+                results[name] = fn()
+            except Exception as e:
+                results[name] = {"ok": False, "error": str(e)}
+            _set_update_progress(results=dict(results))
+        ok = all(bool((r or {}).get("ok")) for r in results.values())
+        if auto and ok:
+            s = _settings()
+            s["lastAutoUpdate"] = datetime.datetime.now().isoformat()
+            _save_settings(s)
+        if not ok:
+            failed = [n for n, r in results.items() if not (r or {}).get("ok")]
+            _set_update_progress(error="更新失败：" + ",".join(failed))
+        _set_update_progress(phase="done", results=dict(results))
+        return {"ok": ok, "results": results, "auto": auto}
+    except Exception as e:
+        _set_update_progress(error=str(e), phase="error")
+        return {"ok": False, "error": str(e)}
+    finally:
+        _UPDATE_PROGRESS["running"] = False
+        _UPDATE_BUSY.release()
+
+
+_auto_scheduler = None
+
+
+def _auto_scheduler_loop():
+    while True:
+        try:
+            if _auto_update_due():
+                _update_all_libraries(auto=True)
+        except Exception:
+            pass
+        time.sleep(300)
+
+
+def _start_auto_scheduler():
+    global _auto_scheduler
+    if _auto_scheduler and _auto_scheduler.is_alive():
+        return _auto_scheduler
+    _auto_scheduler = threading.Thread(
+        target=_auto_scheduler_loop, name="decky-gameinfo-autoupdate", daemon=True
+    )
+    _auto_scheduler.start()
+    return _auto_scheduler
 
 
 # ---------------------------------------------------------------------------
@@ -1067,14 +1188,50 @@ class Plugin:
         return {"ok": True, "settings": _settings()}
 
     @staticmethod
-    async def set_settings(self=None, itadKey="", steamPath="", **kwargs):
+    async def set_settings(self=None, itadKey="", steamPath="", autoUpdate=None, **kwargs):
         s = _settings()
         if itadKey is not None:
             s["itadKey"] = str(itadKey).strip()
         if steamPath is not None:
             s["steamPath"] = str(steamPath).strip()
+        if autoUpdate is not None:
+            s["autoUpdate"] = bool(autoUpdate)
         _save_settings(s)
         return {"ok": True, "settings": s}
+
+    @staticmethod
+    async def update_settings(self=None, **kwargs):
+        """自动更新配置：开关、上次执行时间、下次执行时间。"""
+        s = _settings()
+        return {
+            "ok": True,
+            "autoUpdate": bool(s.get("autoUpdate")),
+            "lastAutoUpdate": s.get("lastAutoUpdate") or "",
+            "nextUpdate": _next_due_slot().isoformat(timespec="minutes"),
+            "due": _auto_update_due(),
+        }
+
+    @staticmethod
+    async def set_auto_update(self=None, enabled=False, **kwargs):
+        s = _settings()
+        s["autoUpdate"] = bool(enabled)
+        _save_settings(s)
+        return {"ok": True, "autoUpdate": s["autoUpdate"]}
+
+    @staticmethod
+    async def update_progress(self=None, **kwargs):
+        return dict(_UPDATE_PROGRESS)
+
+    @staticmethod
+    async def update_all(self=None, key="", **kwargs):
+        """手动更新三库：线程池执行，前端轮询 update_progress 显示进度。"""
+        k = str(key or _settings().get("itadKey") or "").strip()
+        try:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(None, _update_all_libraries, k, False)
+        except Exception as e:
+            _set_update_progress(error=str(e), phase="error", running=False)
+            return {"ok": False, "error": str(e)}
 
     @staticmethod
     async def get_db_info(self=None, **kwargs):
@@ -1580,8 +1737,13 @@ def get():
     return _injector
 
 
-# 插件后端加载时启动商店页注入器（纯后台线程，不阻塞 Decky 生命周期）
+# 插件后端加载时启动商店页注入器与自动更新调度（纯后台线程，不阻塞 Decky 生命周期）
 try:
     start_injector(Query)
+except Exception as _e:
+    pass
+
+try:
+    _start_auto_scheduler()
 except Exception as _e:
     pass
