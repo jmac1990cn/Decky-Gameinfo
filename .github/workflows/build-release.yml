@@ -11,6 +11,11 @@ on:
       - 'releases/**'
   workflow_dispatch:
 
+# 连续 push 时只保留最后一次构建，避免多个任务同时覆盖同一个 Release 资产
+concurrency:
+  group: decky-gameinfo-release
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -48,11 +53,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           NOTES="自动构建于 $(date -u +'%Y-%m-%d %H:%M UTC')，对应 package.json 版本 $VERSION。下载 decky-GameInfo.zip，解压到 ~/homebrew/plugins/decky-GameInfo/ 即可。"
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest decky-GameInfo.zip "$SRC" --clobber
-            gh release edit latest --title "decky-GameInfo 最新版 ($VERSION)" --notes "$NOTES"
-          else
-            gh release create latest decky-GameInfo.zip "$SRC" \
-              --title "decky-GameInfo 最新版 ($VERSION)" --notes "$NOTES" --latest
-          fi
-          echo "Published latest release for $VERSION"
+          publish() {
+            if gh release view latest >/dev/null 2>&1; then
+              gh release upload latest decky-GameInfo.zip "$SRC" --clobber || return 1
+              gh release edit latest --title "decky-GameInfo 最新版 ($VERSION)" --notes "$NOTES" || return 1
+            else
+              gh release create latest decky-GameInfo.zip "$SRC" \
+                --title "decky-GameInfo 最新版 ($VERSION)" --notes "$NOTES" --latest || return 1
+            fi
+          }
+          for attempt in 1 2 3; do
+            if publish; then
+              echo "Published latest release for $VERSION"
+              exit 0
+            fi
+            echo "发布失败，第 $attempt 次重试…"
+            sleep 4
+          done
+          echo "发布 latest Release 失败" >&2
+          exit 1
