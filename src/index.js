@@ -87,6 +87,10 @@
             fontSize: "10px", color: C.muted, marginTop: "2px",
             whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis"
         },
+        toggle: {
+            flexShrink: "0", minWidth: "34px", textAlign: "center", padding: "3px 5px",
+            borderRadius: "6px", fontSize: "10px", fontWeight: "700", letterSpacing: "0.4px"
+        },
         msg: {
             fontSize: "11px", lineHeight: "1.55", padding: "9px 11px", borderRadius: "8px",
             background: "rgba(102,192,244,.10)", border: "1px solid rgba(102,192,244,.20)",
@@ -183,6 +187,28 @@
         );
     }
 
+    function iconClock() {
+        return h("svg", { width: "20", height: "20", viewBox: "0 0 24 24", "aria-hidden": "true" },
+            h("rect", { x: "0", y: "0", width: "24", height: "24", rx: "6", fill: "#1f5f8b" }),
+            h("circle", { cx: "12", cy: "12.5", r: "6.4", fill: "none", stroke: "#e8f3fa", strokeWidth: "1.8" }),
+            h("path", {
+                d: "M12 8.8v4l2.6 1.6", fill: "none", stroke: "#66c0f4",
+                strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round"
+            })
+        );
+    }
+
+    function iconRefresh() {
+        return h("svg", { width: "20", height: "20", viewBox: "0 0 24 24", "aria-hidden": "true" },
+            h("rect", { x: "0", y: "0", width: "24", height: "24", rx: "6", fill: "#6a4bb5" }),
+            h("path", {
+                d: "M18.4 9.2a6.6 6.6 0 1 0 .6 4.4 M18.4 5.6v3.8h-3.8",
+                fill: "none", stroke: "#f0ebff", strokeWidth: "1.9",
+                strokeLinecap: "round", strokeLinejoin: "round"
+            })
+        );
+    }
+
     var REFRESH_CSS = ".sip-refresh-btn:hover{filter:brightness(1.16);}"
         + ".sip-refresh-btn:active{transform:translateY(1px) scale(.985);}"
         + ".sip-refresh-btn[aria-disabled='true']{opacity:.55;cursor:wait;}"
@@ -197,6 +223,8 @@
         var [busy, setBusy] = useState(false);
         var [editingKey, setEditingKey] = useState(false);
         var [keyLoaded, setKeyLoaded] = useState(false);
+        var [autoUpdate, setAutoUpdate] = useState(false);
+        var [updateInfo, setUpdateInfo] = useState(null);
 
         function refreshInfo() {
             return call(serverApi, "get_db_info").then(function (r) {
@@ -210,6 +238,13 @@
             }).catch(function () { setStatus(null); });
         }
 
+        function refreshUpdateSettings() {
+            return call(serverApi, "update_settings").then(function (r) {
+                setAutoUpdate(!!(r && r.autoUpdate));
+                setUpdateInfo(r || {});
+            }).catch(function () { setUpdateInfo({}); });
+        }
+
         useEffect(function () {
             var alive = true;
             call(serverApi, "get_settings").then(function (r) {
@@ -219,6 +254,7 @@
                 setKeyLoaded(true);
             }).catch(function () { setKeyLoaded(true); });
             refreshInfo();
+            refreshUpdateSettings();
             // 注入器状态只在打开面板时读一次：商店页面板由后端自动注入，
             // 无需在非商店页持续轮询检测（避免"未运行"提示与无谓请求）。
             refreshStatus();
@@ -248,39 +284,50 @@
                 .then(function () { setBusy(false); });
         }
 
-        function epicProgressText(p) {
+        function updateProgressText(p) {
             if (!p || !p.running) { return ""; }
-            if (p.phase === "map") {
-                return "正在更新 Epic：已匹配 " + (p.mapped || 0) + " 款 Steam 游戏…";
-            }
-            var scanned = p.scanned || 0;
-            return "正在更新 Epic：已扫描 " + scanned + " 条赠送记录，命中 "
-                + (p.epic || 0) + " 条…";
+            if (p.phase === "owned") { return "正在更新游戏库：扫描 Steam 客户端…"; }
+            if (p.phase === "xgp") { return "正在更新 XGP 会员目录…"; }
+            if (p.phase === "epic") { return "正在更新 Epic 免费记录：连接 ITAD 中…"; }
+            return "正在更新：准备中…";
         }
 
-        function rebuild(name) {
+        function toggleAuto() {
+            var next = !autoUpdate;
+            setAutoUpdate(next);
             setBusy(true);
-            setMsg(name === "epic" ? "正在更新 Epic：准备连接 ITAD…" : "正在更新 " + name + " 库…");
-            var timer = null;
-            if (name === "epic") {
-                timer = setInterval(function () {
-                    call(serverApi, "epic_progress").then(function (p) {
-                        var text = epicProgressText(p);
-                        if (text) { setMsg(text); }
-                    }).catch(function () { /* 进度轮询失败不影响主请求 */ });
-                }, 1500);
-            }
-            call(serverApi, "rebuild_" + name, { key: itadKey }).then(function (r) {
+            call(serverApi, "set_auto_update", { enabled: next }).then(function (r) {
+                setMsg(r && r.autoUpdate
+                    ? "自动更新已开启：每周五 12:00 更新游戏库 / XGP / Epic"
+                    : "自动更新已关闭");
+                return refreshUpdateSettings();
+            }).catch(function (e) {
+                setAutoUpdate(!next);
+                setMsg("设置失败：" + e);
+            }).then(function () { setBusy(false); });
+        }
+
+        function updateAll() {
+            setBusy(true);
+            setMsg("正在更新游戏库 / XGP / Epic…");
+            var timer = setInterval(function () {
+                call(serverApi, "update_progress").then(function (p) {
+                    var text = updateProgressText(p);
+                    if (text) { setMsg(text); }
+                }).catch(function () { /* 进度轮询失败不影响主请求 */ });
+            }, 1500);
+            call(serverApi, "update_all", { key: itadKey }).then(function (r) {
                 if (!r || !r.ok) { throw (r && r.error) || "更新失败"; }
-                if (r.running) { return; }
-                var extra = [];
-                if (r.resumed) { extra.push("断点续传"); }
-                if (r.skippedChunks) { extra.push("跳过 " + r.skippedChunks + " 组映射"); }
-                setMsg(name + " 库已更新" + (r.count != null ? "：" + r.count + " 条" : "")
-                    + (extra.length ? "（" + extra.join("，") + "）" : ""));
-                return refreshInfo();
+                var labels = { owned: "游戏库", xgp: "XGP", epic: "Epic" };
+                var parts = [];
+                ["owned", "xgp", "epic"].forEach(function (k) {
+                    var v = (r.results || {})[k] || {};
+                    parts.push(labels[k] + (v.count != null ? " " + v.count + " 条" : " 完成"));
+                });
+                setMsg("更新完成：" + parts.join("、"));
+                return refreshInfo().then(refreshUpdateSettings);
             }).catch(function (e) { setMsg("更新失败：" + e); })
-                .then(function () { if (timer) { clearInterval(timer); } setBusy(false); });
+                .then(function () { clearInterval(timer); setBusy(false); });
         }
 
         var appid = (status && status.appid) || "";
@@ -336,6 +383,12 @@
             );
         }
 
+        var nextText = (updateInfo && updateInfo.nextUpdate)
+            ? String(updateInfo.nextUpdate).replace("T", " ").slice(5, 16) : "";
+        var autoSub = autoUpdate
+            ? ("已开启 · 下次 " + (nextText || "周五 12:00"))
+            : "每周五 12:00 · 游戏库 / XGP / Epic";
+
         var keyApplyCard = h("div", { style: S.keyApply, role: "button", onClick: openKeyPage },
             h("div", { style: S.keyApplyIcon }, "🔑"),
             h("div", { style: S.keyApplyBody },
@@ -381,40 +434,52 @@
                     h("div", {
                         className: "sip-refresh-btn",
                         role: "button",
+                        "aria-checked": autoUpdate ? "true" : "false",
                         "aria-disabled": busy ? "true" : "false",
                         style: Object.assign({}, S.refreshBtn, {
-                            background: "linear-gradient(135deg,rgba(16,124,16,.30),rgba(127,216,139,.10))",
-                            border: "1px solid rgba(127,216,139,.34)",
-                            boxShadow: "0 2px 10px rgba(16,124,16,.16)"
+                            background: autoUpdate
+                                ? "linear-gradient(135deg,rgba(16,124,16,.34),rgba(127,216,139,.12))"
+                                : "linear-gradient(135deg,rgba(120,140,160,.24),rgba(200,215,225,.06))",
+                            border: autoUpdate ? "1px solid rgba(127,216,139,.38)" : "1px solid rgba(255,255,255,.12)",
+                            boxShadow: autoUpdate ? "0 2px 10px rgba(16,124,16,.18)" : "none"
                         }),
-                        onClick: function () { if (!busy) { rebuild("xgp"); } }
+                        onClick: function () { if (!busy) { toggleAuto(); } }
                     },
                         h("div", {
-                            style: Object.assign({}, S.refreshIcon, { background: "rgba(16,124,16,.26)" })
-                        }, iconXGP()),
+                            style: Object.assign({}, S.refreshIcon, {
+                                background: autoUpdate ? "rgba(16,124,16,.28)" : "rgba(255,255,255,.10)"
+                            })
+                        }, iconClock()),
                         h("div", { style: S.refreshBody },
-                            h("div", { style: S.refreshTitle }, "更新 XGP"),
-                            h("div", { style: S.refreshSub }, "会员目录")
-                        )
+                            h("div", { style: S.refreshTitle }, "自动更新"),
+                            h("div", { style: S.refreshSub }, autoSub)
+                        ),
+                        h("div", {
+                            style: Object.assign({}, S.toggle, {
+                                background: autoUpdate ? "rgba(127,216,139,.26)" : "rgba(255,255,255,.10)",
+                                color: autoUpdate ? C.green : C.muted
+                            })
+                        }, autoUpdate ? "ON" : "OFF")
                     ),
                     h("div", {
                         className: "sip-refresh-btn",
                         role: "button",
                         "aria-disabled": busy ? "true" : "false",
                         style: Object.assign({}, S.refreshBtn, {
-                            background: "linear-gradient(135deg,rgba(150,120,220,.28),rgba(230,226,240,.10))",
-                            border: "1px solid rgba(200,185,245,.30)",
-                            boxShadow: "0 2px 10px rgba(120,90,200,.16)"
+                            background: "linear-gradient(135deg,rgba(150,120,220,.30),rgba(230,226,240,.10))",
+                            border: "1px solid rgba(200,185,245,.32)",
+                            boxShadow: "0 2px 10px rgba(120,90,200,.18)"
                         }),
-                        onClick: function () { if (!busy) { rebuild("epic"); } }
+                        onClick: function () { if (!busy) { updateAll(); } }
                     },
                         h("div", {
-                            style: Object.assign({}, S.refreshIcon, { background: "rgba(200,185,245,.18)" })
-                        }, iconEpic()),
+                            style: Object.assign({}, S.refreshIcon, { background: "rgba(200,185,245,.20)" })
+                        }, iconRefresh()),
                         h("div", { style: S.refreshBody },
-                            h("div", { style: S.refreshTitle }, "更新 Epic"),
-                            h("div", { style: S.refreshSub }, "免费赠送")
-                        )
+                            h("div", { style: S.refreshTitle }, "手动更新"),
+                            h("div", { style: S.refreshSub }, "立即更新游戏库 / XGP / Epic")
+                        ),
+                        h("div", { style: S.keyApplyArrow }, "›")
                     )
                 )
             ),
