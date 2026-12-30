@@ -26,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import base64
+import difflib
 import socket
 import struct
 import threading
@@ -179,7 +180,7 @@ def _norm_title(s):
 
 
 def _title_match(names, candidates):
-    """模糊判定：相等，或长度接近的一方包含另一方（短词不参与，避免 Skul→Skull 误报）"""
+    """模糊判定：相等、长度接近的一方包含另一方，或高度相似（短词不参与，避免 Skul→Skull 误报）"""
     for n in names or []:
         a = _norm_title(n)
         if not a:
@@ -192,6 +193,8 @@ def _title_match(names, candidates):
                 return True
             short, long = (a, b) if len(a) <= len(b) else (b, a)
             if len(short) >= 8 and len(short) / float(len(long)) >= 0.45 and short in long:
+                return True
+            if len(short) >= 10 and difflib.SequenceMatcher(None, a, b).ratio() >= 0.85:
                 return True
     return False
 
@@ -681,26 +684,34 @@ def _nerdzap_date(s):
 
 
 def _parse_nerdzap_epic_html(page):
-    """解析 NerdZap Epic 免费历史页 → 按 Steam appid 聚合的条目列表。
+    """解析 NerdZap Epic 免费历史页 → (有 appid 条目, 无 appid 条目, 扫描行数)。
 
     每个 <li class="eh-row"> 是一条赠送记录，含标题、日期、slug 与 Steam appid
     （data-trailer-appid 或 steamstatic 图片地址）；无需任何 API key。
+    无 Steam appid 的记录只保留名称（及免费次数），供打开商店页时按名称模糊匹配。
     """
     by_appid = {}
+    by_name = {}
     scanned = 0
     for attrs, body in re.findall(r'<li class="eh-row"([^>]*)>(.*?)</li>', page or "", re.S):
-        m = re.search(r'data-trailer-appid="(\d+)"', body) or re.search(
-            r'steam/apps/(\d+)/', body
-        )
-        if not m:
-            continue
-        appid = m.group(1)
         tm = re.search(r'<a class="eh-title"[^>]*>(.*?)</a>', body, re.S)
         if not tm:
             continue
         title = html.unescape(re.sub(r"<[^>]+>", "", tm.group(1))).strip()
         if not title:
             continue
+        m = re.search(r'data-trailer-appid="(\d+)"', body) or re.search(
+            r'steam/apps/(\d+)/', body
+        )
+        if not m:
+            # 无 Steam appid：只保留名称与免费次数，不编造 appid
+            key = _norm_title(title)
+            if key:
+                rec = by_name.setdefault(key, {"title": title, "count": 0})
+                rec["count"] += 1
+            scanned += 1
+            continue
+        appid = m.group(1)
         sm = re.search(r'data-s="([^"]+)"', attrs)
         publish = sm.group(1) if sm else ""
         dm = re.search(r'<span class="eh-date"[^>]*title="([^"]+)"', body)
@@ -730,7 +741,8 @@ def _parse_nerdzap_epic_html(page):
         it["records"] = sorted(
             it["records"], key=lambda r: str(r.get("publish") or ""), reverse=True
         )[:20]
-    return items, scanned
+    no_appid = sorted(by_name.values(), key=lambda x: x["title"].lower())
+    return items, no_appid, scanned
 
 
 def _chunked(seq, size):
@@ -749,24 +761,28 @@ def _refresh_epic(key=""):
     )
     if not isinstance(page, str) or 'class="eh-row"' not in page:
         raise RuntimeError("NerdZap 未返回 Epic 免费历史页面")
-    items, scanned = _parse_nerdzap_epic_html(page)
-    if not items:
+    items, no_appid, scanned = _parse_nerdzap_epic_html(page)
+    if not items and not no_appid:
         raise RuntimeError("NerdZap 页面未解析出 Epic 赠送记录")
 
+    all_items = items + no_appid
     out = {
         "updated": _today(),
         "source": "NerdZap Epic giveaway history",
-        "count": len(items),
-        "items": items,
+        "count": len(all_items),
+        "withAppid": len(items),
+        "nameOnly": len(no_appid),
+        "items": all_items,
     }
     _write_json(_db_path("epic_free"), out)
-    _epic_progress(phase="done", scanned=scanned, epic=len(items),
+    _epic_progress(phase="done", scanned=scanned, epic=len(all_items),
                    mapped=len(items), skippedPages=0, skippedChunks=0,
                    resumed=False, updated=out["updated"], error="")
     return {
         "ok": True,
         "count": out["count"],
         "mapped": len(items),
+        "nameOnly": len(no_appid),
         "scannedGiveaways": scanned,
         "resumed": False,
         "skippedChunks": 0,
@@ -996,7 +1012,7 @@ def _find_in_db(data, appid, names, name_keys):
     if not data or not data.get("items"):
         return None, "empty"
     for it in data["items"]:
-        if appid and str(it.get("appid", "")) == str(appid):
+        if appid and it.get("appid") and str(it["appid"]) == str(appid):
             return it, "appid"
     for it in data["items"]:
         candidates = []
