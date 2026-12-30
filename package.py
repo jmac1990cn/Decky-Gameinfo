@@ -25,6 +25,7 @@ FILES = [
     "main.py",
     "dist/index.js",
     "db/xgp.json",
+    "db/epic_free.json",
     "README.md",
 ]
 
