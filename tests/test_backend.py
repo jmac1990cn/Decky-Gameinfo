@@ -73,6 +73,7 @@ class BackendTest(unittest.TestCase):
         self.assertIsNotNone(builtin)
         self.assertIn("NerdZap", str(builtin.get("source")))
         self.assertGreater(builtin.get("count", 0), 100)
+        self.assertGreater(builtin.get("nameOnly", 0), 0)
         out = asyncio.run(main.Plugin.lookup(main.Plugin, appid="7800"))
         self.assertTrue(out["ok"])
         self.assertTrue(out["epic"]["found"])
@@ -82,8 +83,9 @@ class BackendTest(unittest.TestCase):
         with mock.patch.object(main, "_http", side_effect=fake_http):
             r = asyncio.run(main.Plugin.rebuild_epic(main.Plugin))
         self.assertTrue(r["ok"], r)
-        self.assertEqual(r["count"], 1)
-        self.assertEqual(r["scannedGiveaways"], 2, "无 Steam appid 的行应被跳过")
+        self.assertEqual(r["count"], 2, "有 appid 与仅名称各 1 条")
+        self.assertEqual(r["nameOnly"], 1)
+        self.assertEqual(r["scannedGiveaways"], 3)
         data = main._read_json(main._db_path("epic_free"))
         self.assertEqual(data["source"], "NerdZap Epic giveaway history")
         self.assertEqual(data["items"][0]["appid"], "12345")
@@ -97,6 +99,27 @@ class BackendTest(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertTrue(out["epic"]["found"])
         self.assertEqual(out["epic"]["item"]["appid"], "12345")
+
+    def test_epic_name_only_fuzzy_match_and_appid_priority(self):
+        with mock.patch.object(main, "_http", side_effect=fake_http):
+            asyncio.run(main.Plugin.rebuild_epic(main.Plugin))
+        # 有 appid 时优先按 appid 命中，即使名称能匹配到另一条仅名称记录
+        out = asyncio.run(main.Plugin.lookup(
+            main.Plugin, appid="12345", names='["No Steam Page"]'
+        ))
+        self.assertEqual(out["epic"]["match"], "appid")
+        self.assertEqual(out["epic"]["item"]["appid"], "12345")
+
+        # 无 appid 命中时按名称模糊匹配仅名称条目
+        out = asyncio.run(main.Plugin.lookup(
+            main.Plugin, appid="99999", names='["No Steam Page Deluxe"]'
+        ))
+        self.assertTrue(out["epic"]["found"])
+        self.assertEqual(out["epic"]["match"], "name")
+        self.assertEqual(out["epic"]["item"]["title"], "No Steam Page")
+        self.assertNotIn("appid", out["epic"]["item"])
+        panel = main.build_panel_html(out, "99999")
+        self.assertIn("曾免费 1 次", panel)
 
     def test_epic_retry_on_timeout_and_progress(self):
         calls = {"n": 0}
@@ -130,10 +153,16 @@ class BackendTest(unittest.TestCase):
 
     def test_title_match_no_false_positive(self):
         self.assertFalse(main._title_match(["Skul"], ["Skull and Bones"]))
+        self.assertFalse(main._title_match(["Hades"], ["Hades II"]))
         self.assertTrue(main._title_match(["Hades"], ["Hades"]))
         self.assertTrue(main._title_match(["The Witcher 3 Wild Hunt"], [
             "The Witcher 3 Wild Hunt Game of the Year Edition"
         ]))
+        # 版本/罗马数字轻微差异也应模糊命中
+        self.assertTrue(main._title_match(
+            ["Sid Meier's Civilization VI Platinum Edition"],
+            ["Sid Meier's Civilization 6: Platinum Edition"]
+        ))
 
     def test_panel_marks_current_price_above_low(self):
         data = {
