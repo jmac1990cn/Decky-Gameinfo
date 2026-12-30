@@ -12,6 +12,7 @@ Steam Deck / Decky 插件：打开 Steam 商店游戏详情页时，在页面顶
 - **面板通过本地 CDP 注入**：Decky 前端运行在 `steamloopback.host`，与商店页是独立 CEF 进程，无法直接访问商店 DOM。后端连接 `127.0.0.1:8080`，只从页面读取 appid 和少量标题节点，再把面板插到 `.responsive_page_template_content` 顶部。
 - **史低按需查询**：打开某个游戏页时只查这一款游戏（15 分钟内存缓存），不扫描整库生成价格表。
 - **库判定走内置数据**：Steam 客户端库（`appStore.m_mapApps`）+ `dynamicstore/userdata` 区分本人 / 家庭库；客户端库不可用时回退 `localconfig.vdf` + `librarycache/*.json`。
+- **匹配优先级**：所有库先按 Steam appid 精确匹配，未命中再按游戏名称模糊匹配（相等 / 包含 / 高相似度，短词不参与包含以防误报）；Epic 库中无 appid 的记录只保留名称供此回退路径使用。
 - **单文件后端**：注入器代码内联在 `main.py`，因为 Decky 安装目录不允许新增文件，只能覆盖已有文件。
 - **仅用 Python 标准库**，HTTPS 显式使用系统 CA，避免 Decky 内嵌 certifi 失效。
 
@@ -40,7 +41,7 @@ Steam Deck / Decky 插件：打开 Steam 商店游戏详情页时，在页面顶
 | 史低价格 | ITAD `/lookup/id/shop/61/v1` + `/games/prices/v3?country=CN&shops=61` | 打开游戏页实时查询，需 key |
 | 游戏库 | Steam 客户端 `appStore.m_mapApps`（`app_type=1`，排除附属条目）+ `dynamicstore/userdata` | 首次自动同步；之后每周五 12:00 自动更新或点「手动更新」 |
 | XGP | 内置 631 条目录 + `catalog.gamepass.com` | 每周五 12:00 自动更新 / 「手动更新」，与内置库合并去重 |
-| Epic 免费 | [NerdZap Epic Giveaway History](https://nerdzap.com/free-games/epic/history)（内置 530 款快照 + 在线抓取） | 每周五 12:00 自动更新 / 「手动更新」，无需 key，单次请求约 3 秒 |
+| Epic 免费 | [NerdZap Epic Giveaway History](https://nerdzap.com/free-games/epic/history)（内置 629 条快照：530 含 appid + 99 仅名称） | 每周五 12:00 自动更新 / 「手动更新」，无需 key，单次请求约 3 秒 |
 
 数据文件保存在 `~/homebrew/data/decky-GameInfo/`，更新插件不会丢失。
 
@@ -77,7 +78,7 @@ python3 package.py     # 生成安装包
 - ITAD 的 `storeLow` 不含发生日期，面板只显示金额与当前价。
 - 未配置 ITAD key 时仅史低显示「暂无数据」，游戏库、XGP、Epic 免费判定均不受影响。
 - 史低实时查询依赖本机可访问 ITAD API，失败时回退内置价格库（若有）；Epic 免费依赖 NerdZap，失败时回退内置 `db/epic_free.json`。
-- NerdZap 中未关联 Steam appid 的赠送记录（合集版、无 Steam 页游戏等）不计入数据库。
+- NerdZap 中未关联 Steam appid 的赠送记录（合集版、无 Steam 页游戏等）按名称入库，只保留名称与免费次数。打开商店页时优先按 appid 匹配，appid 未命中再按游戏名称模糊匹配（相等、包含或高相似度），因此这类游戏也可能显示「曾免费」。
 
 ## License
 
