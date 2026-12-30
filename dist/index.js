@@ -288,7 +288,7 @@
             if (!p || !p.running) { return ""; }
             if (p.phase === "owned") { return "正在更新游戏库：扫描 Steam 客户端…"; }
             if (p.phase === "xgp") { return "正在更新 XGP 会员目录…"; }
-            if (p.phase === "epic") { return "正在更新 Epic 免费记录：连接 ITAD 中…"; }
+            if (p.phase === "epic") { return "正在更新 Epic 免费记录：连接 NerdZap 中…"; }
             return "正在更新：准备中…";
         }
 
