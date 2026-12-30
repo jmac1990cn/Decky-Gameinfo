@@ -16,7 +16,7 @@
 import asyncio
 import datetime
 import glob
-import hashlib
+import html
 import json
 import os
 import re
@@ -46,8 +46,14 @@ def _home():
     return h
 
 
+_DATA_DIR_CACHE = None
+
+
 def _data_dir():
     """可写数据目录：优先 Decky data 目录，不可写时回退到用户目录（升级插件不丢数据）"""
+    global _DATA_DIR_CACHE
+    if _DATA_DIR_CACHE:
+        return _DATA_DIR_CACHE
     home = _home()
     candidates = [
         os.path.join(home, "homebrew", "data", DATA_DIR_NAME),
@@ -57,14 +63,13 @@ def _data_dir():
     for p in candidates:
         try:
             os.makedirs(p, exist_ok=True)
-            probe = os.path.join(p, ".write_test")
-            with open(probe, "w") as f:
-                f.write("ok")
-            os.remove(probe)
-            return p
+            if os.access(p, os.W_OK):
+                _DATA_DIR_CACHE = p
+                return p
         except Exception:
             continue
-    return os.path.join(PLUGIN_DIR, "db")
+    _DATA_DIR_CACHE = os.path.join(PLUGIN_DIR, "db")
+    return _DATA_DIR_CACHE
 
 
 def _db_path(name):
@@ -111,11 +116,11 @@ def _ssl_context():
         return None
 
 
-def _http(url, method="GET", body=None, timeout=25):
+def _http(url, method="GET", body=None, timeout=25, accept="application/json"):
     data = None
     headers = {
         "User-Agent": "SteamInfoPanelDecky/2.0 (+Steam Deck)",
-        "Accept": "application/json",
+        "Accept": accept,
     }
     if body is not None:
         data = json.dumps(body).encode("utf-8")
@@ -132,12 +137,13 @@ def _http(url, method="GET", body=None, timeout=25):
         return raw
 
 
-def _http_retry(url, method="GET", body=None, timeout=15, attempts=3):
-    """带重试的 ITAD 请求：单次超时/429/5xx 不再让整次库更新直接失败。"""
+def _http_retry(url, method="GET", body=None, timeout=15, attempts=3,
+                accept="application/json"):
+    """带重试的 HTTP 请求：单次超时/429/5xx 不再让整次库更新直接失败。"""
     last = None
     for i in range(max(1, attempts)):
         try:
-            return _http(url, method=method, body=body, timeout=timeout)
+            return _http(url, method=method, body=body, timeout=timeout, accept=accept)
         except urllib.error.HTTPError as e:
             last = e
             if e.code not in (408, 425, 429, 500, 502, 503, 504):
@@ -298,7 +304,7 @@ def _update_all_libraries(key="", auto=False):
         for name, fn in (
             ("owned", _scan_steam_library),
             ("xgp", _refresh_xgp),
-            ("epic", lambda: _refresh_epic(k)),
+            ("epic", _refresh_epic),
         ):
             _set_update_progress(phase=name)
             try:
@@ -660,28 +666,71 @@ def _refresh_xgp():
 
 
 # ---------------------------------------------------------------------------
-# 3. Epic 免费记录（ITAD Giveaways）
+# 3. Epic 免费记录（NerdZap Epic Giveaway History）
 # ---------------------------------------------------------------------------
 
-def _is_epic_giveaway(g):
-    if not isinstance(g, dict):
-        return False
-    shop = g.get("shop") or {}
-    if str(shop.get("id", "")) == "16":
-        return True
-    if re.search(r"epic", str(shop.get("name", "")), re.I):
-        return True
-    if re.search(r"epic", str(g.get("title", "")), re.I):
-        return True
-    return False
+NERDZAP_EPIC_HISTORY_URL = "https://nerdzap.com/free-games/epic/history"
 
 
-def _appid_from_shop_ids(values):
-    for v in values or []:
-        m = re.match(r"^app/(\d+)$", str(v))
-        if m:
-            return m.group(1)
-    return None
+def _nerdzap_date(s):
+    """把 NerdZap 的展示日期（如 '30 Dec 2026'）转成 ISO 日期"""
+    try:
+        return datetime.datetime.strptime(str(s).strip(), "%d %b %Y").date().isoformat()
+    except Exception:
+        return ""
+
+
+def _parse_nerdzap_epic_html(page):
+    """解析 NerdZap Epic 免费历史页 → 按 Steam appid 聚合的条目列表。
+
+    每个 <li class="eh-row"> 是一条赠送记录，含标题、日期、slug 与 Steam appid
+    （data-trailer-appid 或 steamstatic 图片地址）；无需任何 API key。
+    """
+    by_appid = {}
+    scanned = 0
+    for attrs, body in re.findall(r'<li class="eh-row"([^>]*)>(.*?)</li>', page or "", re.S):
+        m = re.search(r'data-trailer-appid="(\d+)"', body) or re.search(
+            r'steam/apps/(\d+)/', body
+        )
+        if not m:
+            continue
+        appid = m.group(1)
+        tm = re.search(r'<a class="eh-title"[^>]*>(.*?)</a>', body, re.S)
+        if not tm:
+            continue
+        title = html.unescape(re.sub(r"<[^>]+>", "", tm.group(1))).strip()
+        if not title:
+            continue
+        sm = re.search(r'data-s="([^"]+)"', attrs)
+        publish = sm.group(1) if sm else ""
+        dm = re.search(r'<span class="eh-date"[^>]*title="([^"]+)"', body)
+        expiry = ""
+        if dm:
+            parts = re.split(r"\s+to\s+", dm.group(1))
+            if len(parts) == 2:
+                expiry = _nerdzap_date(parts[1])
+        if not expiry:
+            expiry = publish
+        slug = re.search(r'data-slug="([^"]+)"', attrs)
+        url = (
+            "https://nerdzap.com/free-games/epic/" + slug.group(1) + "/"
+            if slug else NERDZAP_EPIC_HISTORY_URL
+        )
+        entry = by_appid.setdefault(appid, {
+            "appid": appid, "title": title, "count": 0, "records": [],
+        })
+        entry["count"] += 1
+        entry["records"].append({
+            "title": title, "publish": publish, "expiry": expiry, "url": url,
+        })
+        scanned += 1
+
+    items = sorted(by_appid.values(), key=lambda x: int(x["appid"]))
+    for it in items:
+        it["records"] = sorted(
+            it["records"], key=lambda r: str(r.get("publish") or ""), reverse=True
+        )[:20]
+    return items, scanned
 
 
 def _chunked(seq, size):
@@ -689,155 +738,38 @@ def _chunked(seq, size):
         yield seq[i:i + size]
 
 
-def _refresh_epic(key):
-    """全量拉取 ITAD 赠送列表 → 过滤 Epic → 批量映射 Steam appid → 生成本地库。
+def _refresh_epic(key=""):
+    """从 NerdZap 抓取 Epic 免费赠送历史，生成按 Steam appid 索引的本地库。
 
-    ITAD 单次最多返回 50 条，全量约 50 页、耗时 2~3 分钟；加入分页重试与
-    断点续传，任何一页偶发超时都不会让整次更新白跑。
+    单页即包含 2018 年至今全部赠送记录，带 Steam appid，无需 ITAD key；
+    请求带重试，失败时保留旧库不覆盖。
     """
-    if not key:
-        raise RuntimeError("未配置 ITAD API key（在插件设置中填写，免费申请：isthereanydeal.com/apps/my）")
-
-    base = "https://api.isthereanydeal.com"
-    state_path = _db_path("epic_scan")
-    key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-    state = _read_json(state_path, None) or {}
-    resumed = bool(state.get("keyHash") == key_hash and not state.get("done"))
-    giveaways = {}
-    if resumed:
-        for gid, rec in (state.get("giveaways") or {}).items():
-            if isinstance(rec, dict) and rec.get("itadId"):
-                giveaways[gid] = rec
-    offset = int(state.get("offset") or 0) if resumed else 0
-    page_limit = 50
-    scanned = offset
-    skipped_pages = 0
-    skipped_chunks = 0
-    _epic_progress(phase="scan", scanned=scanned, epic=len(giveaways),
-                   skippedPages=0, skippedChunks=0, resumed=resumed, error="")
-
-    def save_state(done=False):
-        _write_json(state_path, {
-            "keyHash": key_hash, "offset": offset, "done": done,
-            "scanned": scanned, "giveaways": giveaways,
-            "updated": _today(),
-        })
-
-    while offset < 20000:
-        url = (
-            base + "/giveaways/v1?key=" + urllib.parse.quote(key)
-            + "&offset=%d&limit=%d&expired=true&sort=-publish" % (offset, page_limit)
-        )
-        try:
-            batch = _http_retry(url, timeout=15, attempts=3)
-        except Exception as e:
-            save_state(False)
-            raise RuntimeError(
-                "扫描第 %d 页失败（进度已保存，再点一次「更新 Epic」可续传）：%s"
-                % (scanned // page_limit + 1, e)
-            )
-        if not isinstance(batch, list) or not batch:
-            break
-        for g in batch:
-            if not _is_epic_giveaway(g):
-                continue
-            for game in g.get("games") or []:
-                gid = game.get("id")
-                if not gid:
-                    continue
-                rec = giveaways.setdefault(gid, {
-                    "itadId": gid,
-                    "title": game.get("title", ""),
-                    "count": 0,
-                    "records": [],
-                })
-                rec["count"] += 1
-                rec["records"].append({
-                    "title": g.get("title", ""),
-                    "publish": g.get("publish"),
-                    "expiry": g.get("expiry"),
-                    "url": g.get("details") or g.get("url"),
-                })
-        offset += len(batch)
-        scanned = offset
-        save_state(False)
-        _epic_progress(scanned=scanned, epic=len(giveaways))
-        if len(batch) < page_limit:
-            break
-        time.sleep(0.05)
-
-    if not giveaways:
-        raise RuntimeError("ITAD 未返回 Epic 赠送记录（检查 key 是否有效）")
-
-    _epic_progress(phase="map", mapped=0)
-    gids = list(giveaways.keys())
-    by_appid = {}
-    mapped = 0
-    lookup_url = base + "/lookup/shop/61/id/v1?key=" + urllib.parse.quote(key)
-    for chunk in _chunked(gids, 200):
-        try:
-            r = _http_retry(lookup_url, method="POST", body=chunk, timeout=20, attempts=3)
-        except Exception:
-            skipped_chunks += 1
-            _epic_progress(skippedChunks=skipped_chunks)
-            continue
-        if not isinstance(r, dict):
-            skipped_chunks += 1
-            continue
-        for gid, shop_ids in r.items():
-            appid = _appid_from_shop_ids(shop_ids)
-            if not appid:
-                continue
-            rec = giveaways.get(gid)
-            if not rec:
-                continue
-            rec = dict(rec)
-            rec["appid"] = appid
-            rec["records"] = rec["records"][-20:]
-            entry = by_appid.setdefault(appid, {
-                "appid": appid,
-                "title": rec["title"],
-                "count": 0,
-                "records": [],
-            })
-            entry["count"] += rec["count"]
-            entry["records"].extend(rec["records"])
-            mapped += 1
-        _epic_progress(mapped=mapped)
-        time.sleep(0.05)
-
-    items = []
-    for appid, entry in by_appid.items():
-        entry["records"] = sorted(
-            entry["records"],
-            key=lambda x: str(x.get("publish") or ""),
-            reverse=True,
-        )[:20]
-        items.append(entry)
-    items.sort(key=lambda x: int(x["appid"]))
+    page = _http_retry(
+        NERDZAP_EPIC_HISTORY_URL, timeout=30, attempts=3, accept="text/html"
+    )
+    if not isinstance(page, str) or 'class="eh-row"' not in page:
+        raise RuntimeError("NerdZap 未返回 Epic 免费历史页面")
+    items, scanned = _parse_nerdzap_epic_html(page)
+    if not items:
+        raise RuntimeError("NerdZap 页面未解析出 Epic 赠送记录")
 
     out = {
         "updated": _today(),
-        "source": "ITAD giveaways (Epic)",
+        "source": "NerdZap Epic giveaway history",
         "count": len(items),
         "items": items,
     }
     _write_json(_db_path("epic_free"), out)
-    # 全量完成才清除续传点；key 变更时下次自动从头扫描
-    try:
-        os.remove(state_path)
-    except OSError:
-        pass
-    _epic_progress(phase="done", scanned=scanned, epic=len(giveaways), mapped=mapped,
-                   skippedPages=skipped_pages, skippedChunks=skipped_chunks,
-                   updated=out["updated"], error="")
+    _epic_progress(phase="done", scanned=scanned, epic=len(items),
+                   mapped=len(items), skippedPages=0, skippedChunks=0,
+                   resumed=False, updated=out["updated"], error="")
     return {
         "ok": True,
         "count": out["count"],
-        "mapped": mapped,
+        "mapped": len(items),
         "scannedGiveaways": scanned,
-        "resumed": resumed,
-        "skippedChunks": skipped_chunks,
+        "resumed": False,
+        "skippedChunks": 0,
         "updated": out["updated"],
     }
 
@@ -1119,7 +1051,9 @@ def Query(appid="", names=""):
         os.path.join(PACKAGE_DB_DIR, "owned.json"), None
     )
     xgp_db = _load_xgp()
-    epic_db = _read_json(_db_path("epic_free"), None)
+    epic_db = _read_json(_db_path("epic_free"), None) or _read_json(
+        os.path.join(PACKAGE_DB_DIR, "epic_free.json"), None
+    )
     price_db = _read_json(_db_path("prices"), None)
 
     owned, m_owned = _find_in_db(owned_db, appid, names, ["name"])
@@ -1239,8 +1173,8 @@ class Plugin:
         info = {}
         for name in ("owned", "xgp", "epic_free", "prices"):
             data = _read_json(_db_path(name))
-            if data is None and name == "xgp":
-                data = _read_json(os.path.join(PACKAGE_DB_DIR, "xgp.json"))
+            if data is None and name in ("xgp", "epic_free"):
+                data = _read_json(os.path.join(PACKAGE_DB_DIR, name + ".json"))
             info[name] = {
                 "exists": bool(data),
                 "count": (data or {}).get("count", 0),
@@ -1274,11 +1208,10 @@ class Plugin:
         # 前端可同时调用 epic_progress 显示扫描进度。
         if _EPIC_PROGRESS.get("running"):
             return {"ok": True, "running": True, "msg": "Epic 更新正在进行中"}
-        k = str(key or _settings().get("itadKey") or "").strip()
         _epic_progress(running=True, phase="start", error="")
         try:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, _refresh_epic, k)
+            return await loop.run_in_executor(None, _refresh_epic)
         except Exception as e:
             _epic_progress(phase="error", error=str(e))
             return {"ok": False, "error": str(e)}
@@ -1300,7 +1233,7 @@ class Plugin:
         for name, fn in (
             ("owned", _scan_steam_library),
             ("xgp", _refresh_xgp),
-            ("epic", lambda: _refresh_epic(k)),
+            ("epic", _refresh_epic),
             ("prices", lambda: _refresh_prices(k)),
         ):
             try:
