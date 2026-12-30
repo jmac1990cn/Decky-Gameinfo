@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""后端离线测试：mock ITAD 响应，验证数据库生成与查询（不写入真实 Deck 数据目录）"""
+"""后端离线测试：mock NerdZap / ITAD 响应，验证数据库生成与查询（不写入真实 Deck 数据目录）"""
 import asyncio
 import datetime
 import json
@@ -19,23 +19,25 @@ import main  # noqa: E402
 
 GID = "018d937f-42c6-70a5-a29b-9d8c2e0f7b84"
 
-GIVEAWAYS = [
-    {
-        "id": 1,
-        "title": "Test Game - Free on Epic",
-        "shop": {"id": 16, "name": "Epic Games Store"},
-        "publish": "2026-01-01T00:00:00Z",
-        "expiry": "2026-01-08T00:00:00Z",
-        "details": "https://isthereanydeal.com/giveaways/1/",
-        "games": [{"id": GID, "title": "Test Game"}],
-    },
-    {
-        "id": 2,
-        "title": "Other - Free on GOG",
-        "shop": {"id": 35, "name": "GOG"},
-        "games": [{"id": "018d937f-aaaa-bbbb-cccc-ddddeeeeffff", "title": "Other"}],
-    },
-]
+NERDZAP_HTML = """<ol class="eh-list">
+<li class="eh-year" data-year="2026"><h3>Epic free games 2026</h3></li>
+<li class="eh-row" data-year="2026" data-t="test game" data-s="2026-12-24" data-slug="test-game">
+  <span class="eh-date" title="24 Dec 2026 to 31 Dec 2026">24 Dec 2026</span>
+  <span class="eh-thumb"><img src="https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/12345/header.jpg"></span>
+  <span class="eh-main"><a class="eh-title" href="/free-games/epic/test-game/">Test Game</a>
+  <button class="eh-trailer" data-trailer-appid="12345"></button></span>
+</li>
+<li class="eh-row" data-year="2026" data-t="test game" data-s="2026-01-02" data-slug="test-game">
+  <span class="eh-date" title="2 Jan 2026 to 9 Jan 2026">2 Jan 2026</span>
+  <span class="eh-thumb"><img src="https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/12345/header.jpg"></span>
+  <span class="eh-main"><a class="eh-title" href="/free-games/epic/test-game/">Test Game</a>
+  <button class="eh-trailer" data-trailer-appid="12345"></button></span>
+</li>
+<li class="eh-row" data-year="2026" data-t="no steam page" data-s="2026-01-01" data-slug="no-steam-page">
+  <span class="eh-date" title="1 Jan 2026">1 Jan 2026</span>
+  <span class="eh-main"><a class="eh-title" href="/free-games/epic/no-steam-page/">No Steam Page</a></span>
+</li>
+</ol>"""
 
 PRICES = [{
     "id": GID,
@@ -50,11 +52,9 @@ PRICES = [{
 }]
 
 
-def fake_http(url, method="GET", body=None, timeout=25):
-    if "/giveaways/v1" in url:
-        return GIVEAWAYS
-    if "/lookup/shop/61/id/v1" in url:
-        return {GID: ["app/12345", "sub/999"]}
+def fake_http(url, method="GET", body=None, timeout=25, accept="application/json"):
+    if "nerdzap.com/free-games/epic/history" in url:
+        return NERDZAP_HTML
     if "/lookup/id/shop/61/v1" in url:
         return {"app/12345": GID}
     if "/games/prices/v3" in url:
@@ -63,14 +63,35 @@ def fake_http(url, method="GET", body=None, timeout=25):
 
 
 class BackendTest(unittest.TestCase):
+    def test_epic_builtin_db_fallback(self):
+        """无用户数据时回退内置 NerdZap 数据库，新用户装完即可判定 Epic 免费"""
+        try:
+            os.remove(main._db_path("epic_free"))
+        except OSError:
+            pass
+        builtin = main._read_json(os.path.join(BASE, "db", "epic_free.json"))
+        self.assertIsNotNone(builtin)
+        self.assertIn("NerdZap", str(builtin.get("source")))
+        self.assertGreater(builtin.get("count", 0), 100)
+        out = asyncio.run(main.Plugin.lookup(main.Plugin, appid="7800"))
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["epic"]["found"])
+        self.assertEqual(out["dbUpdated"]["epic"], builtin["updated"])
+
     def test_epic_build_and_lookup(self):
         with mock.patch.object(main, "_http", side_effect=fake_http):
-            r = asyncio.run(main.Plugin.rebuild_epic(main.Plugin, key="fake-key"))
+            r = asyncio.run(main.Plugin.rebuild_epic(main.Plugin))
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["count"], 1)
+        self.assertEqual(r["scannedGiveaways"], 2, "无 Steam appid 的行应被跳过")
         data = main._read_json(main._db_path("epic_free"))
+        self.assertEqual(data["source"], "NerdZap Epic giveaway history")
         self.assertEqual(data["items"][0]["appid"], "12345")
-        self.assertEqual(data["items"][0]["count"], 1)
+        self.assertEqual(data["items"][0]["count"], 2)
+        rec = data["items"][0]["records"][0]
+        self.assertEqual(rec["publish"], "2026-12-24")
+        self.assertEqual(rec["expiry"], "2026-12-31")
+        self.assertIn("nerdzap.com/free-games/epic/test-game/", rec["url"])
 
         out = asyncio.run(main.Plugin.lookup(main.Plugin, appid="12345", names='["Test Game"]'))
         self.assertTrue(out["ok"])
@@ -80,36 +101,20 @@ class BackendTest(unittest.TestCase):
     def test_epic_retry_on_timeout_and_progress(self):
         calls = {"n": 0}
 
-        def flaky(url, method="GET", body=None, timeout=25):
-            if "/giveaways/v1" in url:
+        def flaky(url, method="GET", body=None, timeout=25, accept="application/json"):
+            if "nerdzap.com/free-games/epic/history" in url:
                 calls["n"] += 1
                 if calls["n"] == 1:
                     raise TimeoutError("The read operation timed out")
-            return fake_http(url, method=method, body=body, timeout=timeout)
+            return fake_http(url, method=method, body=body, timeout=timeout, accept=accept)
 
         with mock.patch.object(main, "_http", side_effect=flaky):
-            r = asyncio.run(main.Plugin.rebuild_epic(main.Plugin, key="fake-key"))
+            r = asyncio.run(main.Plugin.rebuild_epic(main.Plugin))
         self.assertTrue(r["ok"], r)
         self.assertEqual(calls["n"], 2, "首次超时后应自动重试")
         p = asyncio.run(main.Plugin.epic_progress(main.Plugin))
         self.assertFalse(p["running"])
         self.assertEqual(p["phase"], "done")
-
-    def test_epic_resume_from_checkpoint(self):
-        key_hash = __import__("hashlib").sha256(b"fake-key").hexdigest()[:16]
-        main._write_json(main._db_path("epic_scan"), {
-            "keyHash": key_hash, "offset": 50, "done": False,
-            "giveaways": {GID: {"itadId": GID, "title": "Test Game",
-                                "count": 1, "records": []}},
-        })
-        with mock.patch.object(main, "_http", side_effect=fake_http):
-            r = asyncio.run(main.Plugin.rebuild_epic(main.Plugin, key="fake-key"))
-        self.assertTrue(r["ok"], r)
-        self.assertTrue(r["resumed"])
-        self.assertEqual(r["scannedGiveaways"], 52)
-        data = main._read_json(main._db_path("epic_free"))
-        self.assertEqual(data["items"][0]["count"], 2)
-        self.assertFalse(os.path.exists(main._db_path("epic_scan")))
 
     def test_price_build_and_lookup(self):
         main._write_json(main._db_path("owned"), {
